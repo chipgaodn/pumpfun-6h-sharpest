@@ -160,7 +160,10 @@ function entryOk(state: BotState, c: Coin): boolean {
     c.vq0,
     c.vt0,
   );
-  if (runup < BigInt(MIN_RUNUP_BPS) || runup > BigInt(MAX_RUNUP_BPS)) return false;
+  // runupBps returns the price ratio scaled by 10000, so 10000 is flat:
+  // the gain in bps is the ratio minus that baseline.
+  const gainBps = runup - BPS;
+  if (gainBps < BigInt(MIN_RUNUP_BPS) || gainBps > BigInt(MAX_RUNUP_BPS)) return false;
   return true;
 }
 
