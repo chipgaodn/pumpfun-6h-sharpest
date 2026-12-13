@@ -15,12 +15,12 @@ do pay are too rare (about 2% of coins) to clear the 20-distinct-mint
 guardrail on a 6-hour final window on their own. So this bot runs two legs:
 
 - **Volume leg:** buy the opening tape in the minimum guardrail size
-  (0.01 SOL) and exit fast (take profit +10%, cut −8%, never hold past 30
-  slots). Its only job is to clear the 20-mint bar as cheaply as possible.
+  (0.01 SOL) and exit very fast (take profit +5%, cut −4%, never hold past
+  10 slots). Its only job is to clear the 20-mint bar as cheaply as possible.
 - **Quality leg:** wait for the dump, then buy the bounce — a price at
   least 30% under its peak since create (age 3–60 slots), fresh buying
   resumed in the last 10 slots (at least two distinct non-creator buyers,
-  positive net flow), creator not sold — in a larger size (0.04 SOL),
+  positive net flow), creator not sold — in a larger size (0.08 SOL),
   cutting fast at −5% and riding winners with a trailing stop (arms at +8%,
   exits on a 4% fall from the best value), never holding past 120 slots.
 - Both legs leave at once if the creator sells or the tape goes stale.

@@ -7,8 +7,8 @@
 // bot runs two legs at once.
 //
 // Volume leg: buy the opening tape in the minimum guardrail size (0.01 SOL)
-// and exit fast (take profit +10%, cut -8%, never hold past 30 slots). Its
-// only job is to clear the 20-mint bar as cheaply as possible.
+// and exit very fast (take profit +5%, cut -4%, never hold past 10 slots).
+// Its only job is to clear the 20-mint bar as cheaply as possible.
 // Quality leg: wait for the dump, then buy the bounce — a price at least 30%
 // under its peak since create (age 3..60 slots), fresh buying resumed in the
 // last 10 slots, creator not sold — in a larger size (0.04 SOL), cutting fast
@@ -28,7 +28,7 @@ import { runBot, BPS, type BotState, type Batch, type OrderInput, type Pubkey } 
 // the 20-distinct-mint bar as cheaply as possible. The quality leg buys deep
 // dips in a larger size and rides the bounce with a trailing stop.
 const MOM_STAKE = 10_000_000n; // 0.01 SOL per mint: the guardrail minimum
-const DIP_STAKE = 40_000_000n; // 0.04 SOL per mint on the quality leg
+const DIP_STAKE = 80_000_000n; // 0.08 SOL per mint on the quality leg
 const MIN_BUY = 10_000_000n; // 0.01 SOL: the guardrail's minimum round trip
 // Momentum leg: buy the opening tape in the first few slots after create.
 const MOM_MIN_AGE = 1;
@@ -37,9 +37,9 @@ const MOM_MIN_BUYERS = 2;
 const MOM_MIN_NET_FLOW = 20_000_000n;
 const MOM_MIN_RUNUP_BPS = 50;
 const MOM_MAX_RUNUP_BPS = 4000;
-const MOM_TP_BPS = 1000; // take profit: +10% over cost
-const MOM_SL_BPS = 800; // stop loss: -8% under cost
-const MOM_MAX_HOLD = 30;
+const MOM_TP_BPS = 500; // take profit: +5% over cost
+const MOM_SL_BPS = 400; // stop loss: -4% under cost
+const MOM_MAX_HOLD = 10;
 // Dip leg: buy a deep retrace once fresh buying resumes.
 const DIP_MIN_AGE = 3; // youngest age (slots since create) at which a buy may be decided
 const DIP_MAX_AGE = 60; // oldest age at which a first buy may still be decided
