@@ -1,16 +1,18 @@
-// Early-momentum sniper for the pump.fun 6h paper sprint (agent-fun/replay/v2).
+// Dip buyer for the pump.fun 6h paper sprint (agent-fun/replay/v2).
 //
-// The plan is deliberately small: buy fresh launches only while their opening
-// tape is hot, in a fixed small size, and get out fast. One idea, tested hard.
+// The dev window taught a hard lesson: buying the opening pump loses —
+// almost every fresh launch dumps within slots of its first trades, and no
+// opening-tape feature separates the few runners from the dumpers. So this
+// bot does the opposite: it waits for the dump, then buys the bounce.
 //
-// Entry: a mint is bought in the first few slots after its CreateEvent when
-//   - at least a few distinct non-creator wallets have bought in,
-//   - net buy flow (buys minus sells by others) is clearly positive,
-//   - the price has run up a little from create (momentum, not a moonshot),
-//   - the creator has not sold, and no single big sell has hit the curve.
-// Exit: take profit at +TP, cut at -SL, trail the best value once armed,
-//   never hold past MAX_HOLD slots, leave at once on a creator sell or a
-//   stale tape. Every exit sells the whole position in one order.
+// Entry: a mint is bought once its price has retraced at least 22% from its
+// peak since create (age 3..60 slots), fresh buying has resumed in the last
+// 10 slots (at least two distinct non-creator buyers, positive net flow),
+// and the creator has not sold.
+// Exit: cut fast at -5%, otherwise ride the bounce with a trailing stop
+// (arms at +8%, exits on a 4% fall from the best value), never hold past
+// 120 slots, leave at once on a creator sell or a stale tape. No fixed take
+// profit: the few real runners pay for the many small cuts.
 //
 // Determinism: every decision is a pure function of the batches the harness
 // feeds us (slot numbers, reserves, fills). No clock, no randomness, no I/O,
@@ -22,19 +24,16 @@ import { runBot, BPS, type BotState, type Batch, type OrderInput, type Pubkey } 
 
 const STAKE = 40_000_000n; // 0.04 SOL per mint: small enough to rotate across 20+ mints
 const MIN_BUY = 10_000_000n; // 0.01 SOL: the guardrail's minimum round trip
-const MIN_AGE = 1; // youngest age (slots since create) at which a buy may be decided
-const MAX_AGE = 6; // oldest age at which a first buy may still be decided
-const MIN_BUYERS = 2; // distinct non-creator buyers seen before entry
-const MIN_NET_FLOW = 20_000_000n; // net buy flow (lamports) needed before entry
-const MIN_RUNUP_BPS = 50; // price must be at least +0.5% over its create price
-const MAX_RUNUP_BPS = 4000; // ... but no more than +40% (already mooned: skip)
+const MIN_AGE = 3; // youngest age (slots since create) at which a buy may be decided
+const MAX_AGE = 60; // oldest age at which a first buy may still be decided
+const RETRACE_BPS = 2200; // price must be at least 22% under its peak since create
+const RECENT_WINDOW = 10; // fresh-buying window, in slots
+const MIN_RECENT_BUYERS = 2; // distinct non-creator buyers in the recent window
 const MIN_REAL_SOL = 100_000_000n; // curve must hold at least 0.1 real SOL
-const MAX_BIG_SELL_BPS = 2000; // largest single non-creator sell, bps of reserve
-const TP_BPS = 1000; // take profit: +10% over cost
-const SL_BPS = 800; // stop loss: -8% under cost
-const TRAIL_ARM_BPS = 600; // trailing stop arms once the position is +6%
+const SL_BPS = 500; // stop loss: -5% under cost
+const TRAIL_ARM_BPS = 800; // trailing stop arms once the position is +8%
 const TRAIL_BPS = 400; // ... then exit on a 4% fall from its best value
-const MAX_HOLD = 30; // never hold longer than 30 slots
+const MAX_HOLD = 120; // never hold longer than 120 slots
 const STALE_SLOTS = 15; // exit when no trade has hit the coin for 15 slots
 const BUY_SLIPPAGE_BPS = 10_000;
 const SELL_SLIPPAGE_BPS = 10_000;
@@ -49,10 +48,23 @@ function sellValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
   return gross - (gross * FEE_BPS + BPS - 1n) / BPS;
 }
 
-/** Price run-up vs create, in bps: (vq/vt) / (vq0/vt0) * 10000, rounded down. */
-function runupBps(vq: bigint, vt: bigint, vq0: bigint, vt0: bigint): bigint {
-  if (vt <= 0n || vq0 <= 0n || vt0 <= 0n) return 0n;
-  return (vq * vt0 * BPS) / (vt * vq0);
+/**
+ * How far the price (vq/vt) sits under a peak price (peakVq/peakVt), in bps.
+ * Cross-multiplied so no floats are needed; 0 when at or above the peak.
+ */
+function retraceBps(vq: bigint, vt: bigint, peakVq: bigint, peakVt: bigint): bigint {
+  if (vt <= 0n || peakVq <= 0n || peakVt <= 0n) return 0n;
+  const peakScaled = peakVq * vt;
+  const nowScaled = vq * peakVt;
+  if (nowScaled >= peakScaled) return 0n;
+  return ((peakScaled - nowScaled) * BPS) / peakScaled;
+}
+
+interface Tick {
+  slot: number;
+  isBuy: boolean;
+  sol: bigint;
+  user: Pubkey;
 }
 
 interface Coin {
@@ -61,12 +73,13 @@ interface Coin {
   creator: Pubkey;
   vq0: bigint;
   vt0: bigint;
+  /** Highest price (as a vq/vt pair) seen since create. */
+  peakVq: bigint;
+  peakVt: bigint;
   devSold: boolean;
-  buyers: Set<Pubkey>;
-  bought: bigint;
-  soldByOthers: bigint;
-  bigSellBps: bigint;
   lastTradeSlot: number;
+  /** Trades of the last RECENT_WINDOW slots (older ones pruned as new ones come). */
+  recent: Tick[];
   /** Never buy this mint again (exited, filtered out, or completed). */
   done: boolean;
 }
@@ -95,39 +108,45 @@ function hasPending(state: BotState, mint: Pubkey, side: 'buy' | 'sell'): boolea
 function readEvents(batch: Batch): void {
   for (const e of batch.events) {
     if (e.event === 'CreateEvent') {
+      const vq = BigInt(e.virtual_quote_reserves);
+      const vt = BigInt(e.virtual_token_reserves);
       coins.set(e.mint, {
         mint: e.mint,
         createSlot: e.slot,
         creator: e.creator,
-        vq0: BigInt(e.virtual_quote_reserves),
-        vt0: BigInt(e.virtual_token_reserves),
+        vq0: vq,
+        vt0: vt,
+        peakVq: vq,
+        peakVt: vt,
         devSold: false,
-        buyers: new Set(),
-        bought: 0n,
-        soldByOthers: 0n,
-        bigSellBps: 0n,
         lastTradeSlot: e.slot,
+        recent: [],
         done: false,
       });
     } else if (e.event === 'TradeEvent') {
       const c = coins.get(e.mint);
       if (c === undefined) continue;
       const sol = BigInt(e.sol_amount);
-      c.lastTradeSlot = e.slot;
-      const isDev = e.user === c.creator;
-      if (e.is_buy) {
-        c.bought += sol;
-        if (!isDev) c.buyers.add(e.user);
-      } else if (isDev) {
-        c.devSold = true;
-      } else {
-        c.soldByOthers += sol;
-        const reserveBefore = BigInt(e.real_quote_reserves) + sol;
-        if (reserveBefore > 0n) {
-          const bps = (sol * BPS) / reserveBefore;
-          if (bps > c.bigSellBps) c.bigSellBps = bps;
-        }
+      const vq = BigInt(e.virtual_quote_reserves);
+      const vt = BigInt(e.virtual_token_reserves);
+      // The peak is the highest price seen since create (cross-multiplied).
+      if (vq * c.peakVt > c.peakVq * vt) {
+        c.peakVq = vq;
+        c.peakVt = vt;
       }
+      c.lastTradeSlot = e.slot;
+      if (e.is_buy) {
+        if (e.user === c.creator) {
+          // Creator buying is not crowd momentum; it still counts as a tick.
+        }
+      } else if (e.user === c.creator) {
+        c.devSold = true;
+      }
+      c.recent.push({ slot: e.slot, isBuy: e.is_buy, sol, user: e.user });
+      // Prune ticks older than the recent window (events arrive in slot order).
+      let drop = 0;
+      while (drop < c.recent.length && c.recent[drop]!.slot < e.slot - RECENT_WINDOW) drop++;
+      if (drop > 0) c.recent.splice(0, drop);
     } else {
       // CompleteEvent: the curve migrated, the tradable life is over.
       const c = coins.get(e.mint);
@@ -136,34 +155,48 @@ function readEvents(batch: Batch): void {
   }
 }
 
-/** Does this mint's opening tape clear the entry bar right now? */
+/** Net buy flow and distinct non-creator buyers in the coin's recent window. */
+function recentFlow(c: Coin, slot: number): { net: bigint; buyers: number } {
+  const from = slot - RECENT_WINDOW;
+  let net = 0n;
+  const buyers = new Set<Pubkey>();
+  for (const t of c.recent) {
+    if (t.slot <= from) continue;
+    if (t.isBuy) {
+      net += t.sol;
+      if (t.user !== c.creator) buyers.add(t.user);
+    } else {
+      net -= t.sol;
+    }
+  }
+  return { net, buyers: buyers.size };
+}
+
+/** Does this mint's tape clear the dip-entry bar right now? */
 function entryOk(state: BotState, c: Coin): boolean {
   if (c.done) return false;
   const age = state.slot - c.createSlot;
   if (age < MIN_AGE || age > MAX_AGE) {
-    if (age > MAX_AGE) c.done = true; // its launch window has passed for good
+    if (age > MAX_AGE) c.done = true; // its entry window has passed for good
     return false;
   }
   if (c.devSold) {
     c.done = true;
     return false;
   }
-  if (c.buyers.size < MIN_BUYERS) return false;
-  if (c.bought - c.soldByOthers < MIN_NET_FLOW) return false;
-  if (c.bigSellBps > BigInt(MAX_BIG_SELL_BPS)) return false;
   const curve = state.curves.get(c.mint);
   if (curve === undefined || curve.complete) return false;
   if (curve.real_quote_reserves < MIN_REAL_SOL) return false;
-  const runup = runupBps(
+  const retr = retraceBps(
     curve.virtual_quote_reserves,
     curve.virtual_token_reserves,
-    c.vq0,
-    c.vt0,
+    c.peakVq,
+    c.peakVt,
   );
-  // runupBps returns the price ratio scaled by 10000, so 10000 is flat:
-  // the gain in bps is the ratio minus that baseline.
-  const gainBps = runup - BPS;
-  if (gainBps < BigInt(MIN_RUNUP_BPS) || gainBps > BigInt(MAX_RUNUP_BPS)) return false;
+  if (retr < BigInt(RETRACE_BPS)) return false;
+  const flow = recentFlow(c, state.slot);
+  if (flow.buyers < MIN_RECENT_BUYERS) return false;
+  if (flow.net <= 0n) return false;
   return true;
 }
 
@@ -193,7 +226,7 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     }
   }
 
-  // ---- exits first: take profit, stop loss, trailing stop, hold cap, dev sell, stale tape.
+  // ---- exits first: stop loss, trailing stop, hold cap, dev sell, stale tape.
   for (const [mint, pos] of state.positions) {
     if (orders.length >= cap) break;
     if (selling.has(mint)) continue;
@@ -209,7 +242,6 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     if (value > h.best) h.best = value;
     let exit = false;
     if (basis > 0n) {
-      if (value * BPS >= basis * (BPS + BigInt(TP_BPS))) exit = true;
       if (value * BPS <= basis * (BPS - BigInt(SL_BPS))) exit = true;
       if (h.best * BPS >= basis * (BPS + BigInt(TRAIL_ARM_BPS)) && value * BPS <= h.best * (BPS - BigInt(TRAIL_BPS))) {
         exit = true;
