@@ -28,7 +28,7 @@ import { runBot, BPS, type BotState, type Batch, type OrderInput, type Pubkey } 
 // the 20-distinct-mint bar as cheaply as possible. The quality leg buys deep
 // dips in a larger size and rides the bounce with a trailing stop.
 const MOM_STAKE = 10_000_000n; // 0.01 SOL per mint: the guardrail minimum
-const DIP_STAKE = 80_000_000n; // 0.08 SOL per mint on the quality leg
+const DIP_STAKE = 40_000_000n; // 0.04 SOL per mint on the quality leg
 const MIN_BUY = 10_000_000n; // 0.01 SOL: the guardrail's minimum round trip
 // Momentum leg: buy the opening tape in the first few slots after create.
 const MOM_MIN_AGE = 1;
