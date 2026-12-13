@@ -1,18 +1,19 @@
-// Dip buyer for the pump.fun 6h paper sprint (agent-fun/replay/v2).
+// Two-leg trader for the pump.fun 6h paper sprint (agent-fun/replay/v2).
 //
-// The dev window taught a hard lesson: buying the opening pump loses —
-// almost every fresh launch dumps within slots of its first trades, and no
-// opening-tape feature separates the few runners from the dumpers. So this
-// bot does the opposite: it waits for the dump, then buys the bounce.
+// The dev window taught two hard lessons: buying the opening pump loses —
+// almost every fresh launch dumps within slots of its first trades — but the
+// deep-dip bounces that do pay are too rare (about 2% of coins) to clear the
+// 20-distinct-mint guardrail on a 6-hour final window on their own. So this
+// bot runs two legs at once.
 //
-// Entry: a mint is bought once its price has retraced at least 22% from its
-// peak since create (age 3..60 slots), fresh buying has resumed in the last
-// 10 slots (at least two distinct non-creator buyers, positive net flow),
-// and the creator has not sold.
-// Exit: cut fast at -5%, otherwise ride the bounce with a trailing stop
-// (arms at +8%, exits on a 4% fall from the best value), never hold past
-// 120 slots, leave at once on a creator sell or a stale tape. No fixed take
-// profit: the few real runners pay for the many small cuts.
+// Volume leg: buy the opening tape in the minimum guardrail size (0.01 SOL)
+// and exit fast (take profit +10%, cut -8%, never hold past 30 slots). Its
+// only job is to clear the 20-mint bar as cheaply as possible.
+// Quality leg: wait for the dump, then buy the bounce — a price at least 30%
+// under its peak since create (age 3..60 slots), fresh buying resumed in the
+// last 10 slots, creator not sold — in a larger size (0.04 SOL), cutting fast
+// at -5% and riding winners with a trailing stop (arms at +8%, exits on a 4%
+// fall from the best value), never holding past 120 slots.
 //
 // Determinism: every decision is a pure function of the batches the harness
 // feeds us (slot numbers, reserves, fills). No clock, no randomness, no I/O,
@@ -22,18 +23,34 @@ import { runBot, BPS, type BotState, type Batch, type OrderInput, type Pubkey } 
 
 // ---- knobs (tuned against the dev window with grade-local) -----------------
 
-const STAKE = 40_000_000n; // 0.04 SOL per mint: small enough to rotate across 20+ mints
+// Two legs share one bot. The volume leg buys the opening pump in the
+// minimum guardrail size (0.01 SOL) and exits fast: its only job is to clear
+// the 20-distinct-mint bar as cheaply as possible. The quality leg buys deep
+// dips in a larger size and rides the bounce with a trailing stop.
+const MOM_STAKE = 10_000_000n; // 0.01 SOL per mint: the guardrail minimum
+const DIP_STAKE = 40_000_000n; // 0.04 SOL per mint on the quality leg
 const MIN_BUY = 10_000_000n; // 0.01 SOL: the guardrail's minimum round trip
-const MIN_AGE = 3; // youngest age (slots since create) at which a buy may be decided
-const MAX_AGE = 60; // oldest age at which a first buy may still be decided
-const RETRACE_BPS = 2200; // price must be at least 22% under its peak since create
+// Momentum leg: buy the opening tape in the first few slots after create.
+const MOM_MIN_AGE = 1;
+const MOM_MAX_AGE = 6;
+const MOM_MIN_BUYERS = 2;
+const MOM_MIN_NET_FLOW = 20_000_000n;
+const MOM_MIN_RUNUP_BPS = 50;
+const MOM_MAX_RUNUP_BPS = 4000;
+const MOM_TP_BPS = 1000; // take profit: +10% over cost
+const MOM_SL_BPS = 800; // stop loss: -8% under cost
+const MOM_MAX_HOLD = 30;
+// Dip leg: buy a deep retrace once fresh buying resumes.
+const DIP_MIN_AGE = 3; // youngest age (slots since create) at which a buy may be decided
+const DIP_MAX_AGE = 60; // oldest age at which a first buy may still be decided
+const DIP_RETRACE_BPS = 3000; // price must be at least 30% under its peak since create
 const RECENT_WINDOW = 10; // fresh-buying window, in slots
 const MIN_RECENT_BUYERS = 2; // distinct non-creator buyers in the recent window
 const MIN_REAL_SOL = 100_000_000n; // curve must hold at least 0.1 real SOL
-const SL_BPS = 500; // stop loss: -5% under cost
+const DIP_SL_BPS = 500; // stop loss: -5% under cost
 const TRAIL_ARM_BPS = 800; // trailing stop arms once the position is +8%
 const TRAIL_BPS = 400; // ... then exit on a 4% fall from its best value
-const MAX_HOLD = 120; // never hold longer than 120 slots
+const DIP_MAX_HOLD = 120; // never hold longer than 120 slots
 const STALE_SLOTS = 15; // exit when no trade has hit the coin for 15 slots
 const BUY_SLIPPAGE_BPS = 10_000;
 const SELL_SLIPPAGE_BPS = 10_000;
@@ -46,6 +63,12 @@ function sellValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
   if (tokens <= 0n || vt <= 0n) return 0n;
   const gross = (tokens * vq) / (vt + tokens);
   return gross - (gross * FEE_BPS + BPS - 1n) / BPS;
+}
+
+/** Price run-up vs create, in bps: (vq/vt) / (vq0/vt0) * 10000, rounded down. */
+function runupBps(vq: bigint, vt: bigint, vq0: bigint, vt0: bigint): bigint {
+  if (vt <= 0n || vq0 <= 0n || vt0 <= 0n) return 0n;
+  return (vq * vt0 * BPS) / (vt * vq0);
 }
 
 /**
@@ -77,15 +100,24 @@ interface Coin {
   peakVq: bigint;
   peakVt: bigint;
   devSold: boolean;
+  /** Opening-tape counters for the momentum leg. */
+  buyers: Set<Pubkey>;
+  bought: bigint;
+  soldByOthers: bigint;
+  bigSellBps: bigint;
   lastTradeSlot: number;
   /** Trades of the last RECENT_WINDOW slots (older ones pruned as new ones come). */
   recent: Tick[];
   /** Never buy this mint again (exited, filtered out, or completed). */
   done: boolean;
+  /** The momentum window has passed; only the dip leg may still take it. */
+  momDone: boolean;
 }
 
 interface Held {
   openedSlot: number;
+  /** Which leg opened this position (decides its exits). */
+  kind: 'mom' | 'dip';
   /** Tx fees paid on this position's fills, added to the cost basis. */
   txPaid: bigint;
   /** Best net value seen so far (for the trailing stop). */
@@ -119,9 +151,14 @@ function readEvents(batch: Batch): void {
         peakVq: vq,
         peakVt: vt,
         devSold: false,
+        buyers: new Set(),
+        bought: 0n,
+        soldByOthers: 0n,
+        bigSellBps: 0n,
         lastTradeSlot: e.slot,
         recent: [],
         done: false,
+        momDone: false,
       });
     } else if (e.event === 'TradeEvent') {
       const c = coins.get(e.mint);
@@ -135,12 +172,19 @@ function readEvents(batch: Batch): void {
         c.peakVt = vt;
       }
       c.lastTradeSlot = e.slot;
+      const isDev = e.user === c.creator;
       if (e.is_buy) {
-        if (e.user === c.creator) {
-          // Creator buying is not crowd momentum; it still counts as a tick.
-        }
-      } else if (e.user === c.creator) {
+        c.bought += sol;
+        if (!isDev) c.buyers.add(e.user);
+      } else if (isDev) {
         c.devSold = true;
+      } else {
+        c.soldByOthers += sol;
+        const reserveBefore = BigInt(e.real_quote_reserves) + sol;
+        if (reserveBefore > 0n) {
+          const bps = (sol * BPS) / reserveBefore;
+          if (bps > c.bigSellBps) c.bigSellBps = bps;
+        }
       }
       c.recent.push({ slot: e.slot, isBuy: e.is_buy, sol, user: e.user });
       // Prune ticks older than the recent window (events arrive in slot order).
@@ -172,12 +216,43 @@ function recentFlow(c: Coin, slot: number): { net: bigint; buyers: number } {
   return { net, buyers: buyers.size };
 }
 
+/** Does this mint's opening tape clear the momentum-entry bar right now? */
+function momEntryOk(state: BotState, c: Coin): boolean {
+  if (c.done || c.momDone) return false;
+  const age = state.slot - c.createSlot;
+  if (age < MOM_MIN_AGE || age > MOM_MAX_AGE) {
+    if (age > MOM_MAX_AGE) c.momDone = true; // the launch window has passed
+    return false;
+  }
+  if (c.devSold) {
+    c.momDone = true;
+    return false;
+  }
+  if (c.buyers.size < MOM_MIN_BUYERS) return false;
+  if (c.bought - c.soldByOthers < MOM_MIN_NET_FLOW) return false;
+  if (c.bigSellBps > 2000n) return false;
+  const curve = state.curves.get(c.mint);
+  if (curve === undefined || curve.complete) return false;
+  if (curve.real_quote_reserves < MIN_REAL_SOL) return false;
+  const runup = runupBps(
+    curve.virtual_quote_reserves,
+    curve.virtual_token_reserves,
+    c.vq0,
+    c.vt0,
+  );
+  // runupBps returns the price ratio scaled by 10000, so 10000 is flat:
+  // the gain in bps is the ratio minus that baseline.
+  const gainBps = runup - BPS;
+  if (gainBps < BigInt(MOM_MIN_RUNUP_BPS) || gainBps > BigInt(MOM_MAX_RUNUP_BPS)) return false;
+  return true;
+}
+
 /** Does this mint's tape clear the dip-entry bar right now? */
-function entryOk(state: BotState, c: Coin): boolean {
+function dipEntryOk(state: BotState, c: Coin): boolean {
   if (c.done) return false;
   const age = state.slot - c.createSlot;
-  if (age < MIN_AGE || age > MAX_AGE) {
-    if (age > MAX_AGE) c.done = true; // its entry window has passed for good
+  if (age < DIP_MIN_AGE || age > DIP_MAX_AGE) {
+    if (age > DIP_MAX_AGE) c.done = true; // its entry window has passed for good
     return false;
   }
   if (c.devSold) {
@@ -193,12 +268,15 @@ function entryOk(state: BotState, c: Coin): boolean {
     c.peakVq,
     c.peakVt,
   );
-  if (retr < BigInt(RETRACE_BPS)) return false;
+  if (retr < BigInt(DIP_RETRACE_BPS)) return false;
   const flow = recentFlow(c, state.slot);
   if (flow.buyers < MIN_RECENT_BUYERS) return false;
   if (flow.net <= 0n) return false;
   return true;
 }
+
+let momSeq = 0;
+let dipSeq = 0;
 
 function onBatch(state: BotState, batch: Batch): OrderInput[] {
   readEvents(batch);
@@ -206,7 +284,8 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
   const cap = state.hello.caps.max_orders_per_batch;
   const tx = state.txFeeLamports();
 
-  // Track fills: a filled buy opens a position record; harness closes clear it.
+  // Track fills: a filled buy opens a position record tagged with its leg;
+  // harness closes clear it.
   for (const f of batch.fills) {
     if (f.client_id.startsWith('_')) {
       held.delete(f.mint);
@@ -216,7 +295,12 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     const h = held.get(f.mint);
     if (h !== undefined && f.status !== 'rejected') h.txPaid += BigInt(f.tx_fee_lamports);
     if (f.side === 'buy' && f.status === 'filled' && h === undefined) {
-      held.set(f.mint, { openedSlot: f.slot, txPaid: BigInt(f.tx_fee_lamports), best: 0n });
+      held.set(f.mint, {
+        openedSlot: f.slot,
+        kind: f.client_id.startsWith('d') ? 'dip' : 'mom',
+        txPaid: BigInt(f.tx_fee_lamports),
+        best: 0n,
+      });
     }
   }
   for (const mint of [...selling]) if (!hasPending(state, mint, 'sell')) selling.delete(mint);
@@ -226,13 +310,14 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     }
   }
 
-  // ---- exits first: stop loss, trailing stop, hold cap, dev sell, stale tape.
+  // ---- exits first: each leg exits by its own rules; both leave at once
+  // on a creator sell or a stale tape.
   for (const [mint, pos] of state.positions) {
     if (orders.length >= cap) break;
     if (selling.has(mint)) continue;
     let h = held.get(mint);
     if (h === undefined) {
-      h = { openedSlot: state.slot, txPaid: tx, best: 0n };
+      h = { openedSlot: state.slot, kind: 'mom', txPaid: tx, best: 0n };
       held.set(mint, h);
     }
     const curve = state.curves.get(mint);
@@ -242,12 +327,18 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     if (value > h.best) h.best = value;
     let exit = false;
     if (basis > 0n) {
-      if (value * BPS <= basis * (BPS - BigInt(SL_BPS))) exit = true;
-      if (h.best * BPS >= basis * (BPS + BigInt(TRAIL_ARM_BPS)) && value * BPS <= h.best * (BPS - BigInt(TRAIL_BPS))) {
-        exit = true;
+      if (h.kind === 'mom') {
+        if (value * BPS >= basis * (BPS + BigInt(MOM_TP_BPS))) exit = true;
+        if (value * BPS <= basis * (BPS - BigInt(MOM_SL_BPS))) exit = true;
+        if (state.slot - h.openedSlot >= MOM_MAX_HOLD) exit = true;
+      } else {
+        if (value * BPS <= basis * (BPS - BigInt(DIP_SL_BPS))) exit = true;
+        if (h.best * BPS >= basis * (BPS + BigInt(TRAIL_ARM_BPS)) && value * BPS <= h.best * (BPS - BigInt(TRAIL_BPS))) {
+          exit = true;
+        }
+        if (state.slot - h.openedSlot >= DIP_MAX_HOLD) exit = true;
       }
     }
-    if (state.slot - h.openedSlot >= MAX_HOLD) exit = true;
     const c = coins.get(mint);
     if (c !== undefined) {
       if (c.devSold) exit = true;
@@ -259,21 +350,32 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     if (c !== undefined) c.done = true;
   }
 
-  // ---- entries: scan mints in first-seen order, oldest launch first.
+  // ---- entries: the quality leg first, then the volume leg, oldest first.
   let free = state.freeCashLamports() - tx * BigInt(orders.length);
   let open = state.committedPositionCount();
-  for (const c of coins.values()) {
-    if (orders.length >= cap) break;
-    if (open >= state.hello.caps.max_open_positions) break;
-    if (hasPending(state, c.mint, 'buy')) continue;
-    if (!entryOk(state, c)) continue;
+  const tryBuy = (c: Coin, stake: bigint, prefix: 'm' | 'd'): boolean => {
+    if (orders.length >= cap) return false;
+    if (open >= state.hello.caps.max_open_positions) return false;
+    if (hasPending(state, c.mint, 'buy')) return false;
     const maxBuy = state.maxBuyLamports(c.mint);
-    const amount = STAKE < maxBuy ? STAKE : maxBuy;
-    if (amount < MIN_BUY) continue;
-    if (free < amount + tx) continue;
-    orders.push({ side: 'buy', mint: c.mint, quote_lamports: amount, max_slippage_bps: BUY_SLIPPAGE_BPS });
+    const amount = stake < maxBuy ? stake : maxBuy;
+    if (amount < MIN_BUY) return false;
+    if (free < amount + tx) return false;
+    const id = prefix === 'd' ? `d${++dipSeq}` : `m${++momSeq}`;
+    orders.push({ side: 'buy', mint: c.mint, quote_lamports: amount, max_slippage_bps: BUY_SLIPPAGE_BPS, client_id: id });
     free -= amount + tx;
     open += 1;
+    return true;
+  };
+  for (const c of coins.values()) {
+    if (orders.length >= cap || open >= state.hello.caps.max_open_positions) break;
+    if (!dipEntryOk(state, c)) continue;
+    tryBuy(c, DIP_STAKE, 'd');
+  }
+  for (const c of coins.values()) {
+    if (orders.length >= cap || open >= state.hello.caps.max_open_positions) break;
+    if (!momEntryOk(state, c)) continue;
+    tryBuy(c, MOM_STAKE, 'm');
   }
   return orders;
 }
